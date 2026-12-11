@@ -532,7 +532,8 @@ public actor OmniConverterEngine {
     
     // MARK: - PDF Studio (Kompression & Extraktion)
     
-    /// Echte PDF-Kompression: Rendert jede Seite auf maxDPI und komprimiert sie via JPEG
+    /// Echte PDF-Kompression: Rendert jede Seite auf maxDPI (unter Berücksichtigung von CropBox & Rotation)
+    /// und bettet die JPEG-komprimierten Seiten exakt eingepasst in ein neues PDF ein.
     public func compressPDF(
         sourceURL: URL,
         maxDPI: CGFloat = 150,
@@ -555,75 +556,156 @@ public actor OmniConverterEngine {
             throw CocoaError(.fileReadCorruptFile)
         }
         
-        let newDocument = PDFDocument()
-        let scale = maxDPI / 72.0
+        let dpiTag = (maxDPI <= 72) ? "Mail_72DPI" : "\(Int(maxDPI))DPI"
+        let dest = destinationURL ?? safeDestination(for: sourceURL, suffix: "Compressed_\(dpiTag)", newExtension: "pdf")
+        let tempURL = dest.deletingLastPathComponent()
+            .appendingPathComponent(".\(dest.lastPathComponent).\(UUID().uuidString).tmp.pdf")
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         
-        for i in 0..<pageCount {
-            guard let page = document.page(at: i) else { continue }
-            let pageBounds = page.bounds(for: .mediaBox)
-            
-            let pixelWidth = max(1, Int(pageBounds.width * scale))
-            let pixelHeight = max(1, Int(pageBounds.height * scale))
-            
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            guard let context = CGContext(
-                data: nil,
-                width: pixelWidth,
-                height: pixelHeight,
-                bitsPerComponent: 8,
-                bytesPerRow: pixelWidth * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else { continue }
-            
-            // Weißer Hintergrund
-            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-            context.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
-            
-            // Skalierung für DPI
-            context.saveGState()
-            context.scaleBy(x: scale, y: scale)
-            
-            let nsContext = NSGraphicsContext(cgContext: context, flipped: false)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = nsContext
-            page.draw(with: .mediaBox, to: context)
-            NSGraphicsContext.restoreGraphicsState()
-            context.restoreGState()
-            
-            guard let cgImage = context.makeImage() else { continue }
-            
-            // JPEG-Kompression
-            let jpegData = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(
-                jpegData as CFMutableData,
-                "public.jpeg" as CFString,
-                1,
-                nil
-            ) else { continue }
-            
-            let options: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: quality
-            ]
-            CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { continue }
-            
-            if let compressedImage = NSImage(data: jpegData as Data),
-               let newPage = PDFPage(image: compressedImage) {
-                newPage.setBounds(pageBounds, for: .mediaBox)
-                newDocument.insert(newPage, at: newDocument.pageCount)
+        var defaultBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+        if let firstPage = document.page(at: 0) {
+            let firstSize = visualPageSize(for: firstPage)
+            if firstSize.width > 0 && firstSize.height > 0 {
+                defaultBox = CGRect(origin: .zero, size: firstSize)
             }
         }
         
-        guard newDocument.pageCount > 0, let outputData = newDocument.dataRepresentation() else {
+        guard let pdfContext = CGContext(tempURL as CFURL, mediaBox: &defaultBox, nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
         
-        let dpiTag = (maxDPI <= 72) ? "Mail_72DPI" : "\(Int(maxDPI))DPI"
-        let dest = destinationURL ?? safeDestination(for: sourceURL, suffix: "Compressed_\(dpiTag)", newExtension: "pdf")
+        // Verhindert massives Upscaling bei Foto-PDFs mit übergroßen Point-Dimensionen (z. B. 3024x4032pt)
+        let maxLongEdgePixels: CGFloat = (maxDPI <= 72) ? 1200.0 : max(2400.0, (maxDPI / 72.0) * 1200.0)
+        let baseScale = max(0.1, maxDPI / 72.0)
+        let clampedQuality = min(1.0, max(0.05, quality))
+        var renderedPages = 0
         
-        try outputData.write(to: dest, options: .atomic)
+        for i in 0..<pageCount {
+            if let page = document.page(at: i),
+               autoreleasepool(invoking: {
+                   Self.renderCompressedPDFPage(
+                       page: page,
+                       to: pdfContext,
+                       baseScale: baseScale,
+                       maxLongEdgePixels: maxLongEdgePixels,
+                       quality: clampedQuality
+                   )
+               }) {
+                renderedPages += 1
+            }
+        }
+        
+        pdfContext.closePDF()
+        
+        guard renderedPages > 0, FileManager.default.fileExists(atPath: tempURL.path) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: tempURL, to: dest)
         return dest
+    }
+    
+    private nonisolated static func renderCompressedPDFPage(
+        page: PDFPage,
+        to pdfContext: CGContext,
+        baseScale: CGFloat,
+        maxLongEdgePixels: CGFloat,
+        quality: CGFloat
+    ) -> Bool {
+        let cropBox = page.bounds(for: .cropBox)
+        let activeBox: PDFDisplayBox = (!cropBox.isEmpty && cropBox.width > 0 && cropBox.height > 0) ? .cropBox : .mediaBox
+        let bounds = page.bounds(for: activeBox)
+        let normalizedRotation = ((page.rotation % 360) + 360) % 360
+        let visualSize = (normalizedRotation == 90 || normalizedRotation == 270)
+            ? CGSize(width: bounds.height, height: bounds.width)
+            : bounds.size
+        guard visualSize.width > 0, visualSize.height > 0 else { return false }
+        
+        let longEdgePoints = max(visualSize.width, visualSize.height)
+        let effectiveScale = min(baseScale, maxLongEdgePixels / longEdgePoints)
+        
+        let pixelWidth = max(1, Int(round(visualSize.width * effectiveScale)))
+        let pixelHeight = max(1, Int(round(visualSize.height * effectiveScale)))
+        
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let bitmapContext = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelWidth * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        
+        // Weißer Hintergrund
+        bitmapContext.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        bitmapContext.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        
+        // Vollständigen sichtbaren Bereich (inkl. CropBox-Offset & Rotation) in Bitmap rendern
+        bitmapContext.saveGState()
+        bitmapContext.scaleBy(x: effectiveScale, y: effectiveScale)
+        page.draw(with: activeBox, to: bitmapContext)
+        bitmapContext.restoreGState()
+        
+        guard let renderedCGImage = bitmapContext.makeImage() else { return false }
+        
+        // JPEG-Kompression
+        let jpegData = NSMutableData()
+        guard let imageDest = CGImageDestinationCreateWithData(
+            jpegData as CFMutableData,
+            "public.jpeg" as CFString,
+            1,
+            nil
+        ) else { return false }
+        
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(imageDest, renderedCGImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(imageDest) else { return false }
+        
+        // Direkt als JPEG-CGImage exakt in pageMediaBox einbetten (kein DPI-Zoom-Bug durch PDFPage(image:))
+        let embeddedImage: CGImage
+        if let provider = CGDataProvider(data: jpegData as CFData),
+           let jpegCGImage = CGImage(
+            jpegDataProviderSource: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+           ) {
+            embeddedImage = jpegCGImage
+        } else {
+            embeddedImage = renderedCGImage
+        }
+        
+        var pageMediaBox = CGRect(origin: .zero, size: visualSize)
+        let boxData = Data(bytes: &pageMediaBox, count: MemoryLayout<CGRect>.size)
+        pdfContext.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+        pdfContext.draw(embeddedImage, in: pageMediaBox)
+        pdfContext.endPDFPage()
+        return true
+    }
+    
+    private func visualPageSize(for page: PDFPage, box: PDFDisplayBox? = nil) -> CGSize {
+        let activeBox: PDFDisplayBox
+        if let box = box {
+            activeBox = box
+        } else {
+            let crop = page.bounds(for: .cropBox)
+            activeBox = (!crop.isEmpty && crop.width > 0 && crop.height > 0) ? .cropBox : .mediaBox
+        }
+        let bounds = page.bounds(for: activeBox)
+        let normalizedRotation = ((page.rotation % 360) + 360) % 360
+        if normalizedRotation == 90 || normalizedRotation == 270 {
+            return CGSize(width: bounds.height, height: bounds.width)
+        }
+        return bounds.size
     }
     
     /// Extrahiert Seiten aus einem PDF anhand eines Selektions-Strings wie "1, 3-5, 7"

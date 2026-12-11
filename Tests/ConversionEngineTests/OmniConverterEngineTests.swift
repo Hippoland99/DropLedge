@@ -152,6 +152,87 @@ final class OmniConverterEngineTests: XCTestCase {
         XCTAssertEqual(doc?.pageCount, 3)
     }
     
+    func testPDFCompression150DPIPreservesFullPageWithoutZoom() async throws {
+        let engine = OmniConverterEngine.shared
+        let sourceURL = tempDirectory.appendingPathComponent("quadrants_rotated.pdf")
+        
+        // Erstelle 2 Seiten: Seite 1 hochkant (400x600) mit 4 verschiedenen Ecken-Farben + rotation 90,
+        // Seite 2 querformat (500x350) mit 4 Ecken-Farben.
+        var defaultBox = CGRect(x: 0, y: 0, width: 400, height: 600)
+        guard let pdfCtx = CGContext(sourceURL as CFURL, mediaBox: &defaultBox, nil) else {
+            XCTFail("Konnte Test-PDF nicht erzeugen")
+            return
+        }
+        
+        var box1 = CGRect(x: 0, y: 0, width: 400, height: 600)
+        let data1 = Data(bytes: &box1, count: MemoryLayout<CGRect>.size)
+        pdfCtx.beginPDFPage([kCGPDFContextMediaBox: data1] as CFDictionary)
+        pdfCtx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1)) // Bottom-Left: Rot
+        pdfCtx.fill(CGRect(x: 0, y: 0, width: 200, height: 300))
+        pdfCtx.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1)) // Bottom-Right: Grün
+        pdfCtx.fill(CGRect(x: 200, y: 0, width: 200, height: 300))
+        pdfCtx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1)) // Top-Left: Blau
+        pdfCtx.fill(CGRect(x: 0, y: 300, width: 200, height: 300))
+        pdfCtx.setFillColor(CGColor(red: 1, green: 1, blue: 0, alpha: 1)) // Top-Right: Gelb
+        pdfCtx.fill(CGRect(x: 200, y: 300, width: 200, height: 300))
+        pdfCtx.endPDFPage()
+        
+        var box2 = CGRect(x: 0, y: 0, width: 500, height: 350)
+        let data2 = Data(bytes: &box2, count: MemoryLayout<CGRect>.size)
+        pdfCtx.beginPDFPage([kCGPDFContextMediaBox: data2] as CFDictionary)
+        pdfCtx.setFillColor(CGColor(red: 0, green: 1, blue: 1, alpha: 1)) // Cyan
+        pdfCtx.fill(CGRect(x: 0, y: 0, width: 250, height: 350))
+        pdfCtx.setFillColor(CGColor(red: 1, green: 0, blue: 1, alpha: 1)) // Magenta
+        pdfCtx.fill(CGRect(x: 250, y: 0, width: 250, height: 350))
+        pdfCtx.endPDFPage()
+        pdfCtx.closePDF()
+        
+        // Rotation auf Seite 1 setzen und neu speichern
+        if let origDoc = PDFDocument(url: sourceURL) {
+            origDoc.page(at: 0)?.rotation = 90
+            origDoc.write(to: sourceURL)
+        }
+        
+        let origDoc = try XCTUnwrap(PDFDocument(url: sourceURL))
+        let compressedURL = try await engine.compressPDF(sourceURL: sourceURL, maxDPI: 150, quality: 0.65)
+        let compDoc = try XCTUnwrap(PDFDocument(url: compressedURL))
+        
+        XCTAssertEqual(compDoc.pageCount, 2)
+        
+        // Seite 1 (visuell 600x400 nach 90° Rotation) darf nicht gezoomt/beschnitten sein!
+        let compPage1 = try XCTUnwrap(compDoc.page(at: 0))
+        XCTAssertEqual(compPage1.bounds(for: .mediaBox).width, 600, accuracy: 1.0)
+        XCTAssertEqual(compPage1.bounds(for: .mediaBox).height, 400, accuracy: 1.0)
+        
+        // Seite 2 (500x350) behält eigene Größe
+        let compPage2 = try XCTUnwrap(compDoc.page(at: 1))
+        XCTAssertEqual(compPage2.bounds(for: .mediaBox).width, 500, accuracy: 1.0)
+        XCTAssertEqual(compPage2.bounds(for: .mediaBox).height, 350, accuracy: 1.0)
+        
+        // Alle 4 Ecken von Seite 1 prüfen (bei einem Zoom-Bug wären 3 der 4 Ecken falsch!)
+        let origPage1 = try XCTUnwrap(origDoc.page(at: 0))
+        let origThumb = origPage1.thumbnail(of: CGSize(width: 600, height: 400), for: .cropBox)
+        let compThumb = compPage1.thumbnail(of: CGSize(width: 600, height: 400), for: .cropBox)
+        
+        let origRep = try XCTUnwrap(NSBitmapImageRep(data: origThumb.tiffRepresentation!))
+        let compRep = try XCTUnwrap(NSBitmapImageRep(data: compThumb.tiffRepresentation!))
+        
+        let samplePoints = [
+            (20, 20),
+            (origRep.pixelsWide - 20, 20),
+            (20, origRep.pixelsHigh - 20),
+            (origRep.pixelsWide - 20, origRep.pixelsHigh - 20)
+        ]
+        
+        for (px, py) in samplePoints {
+            let cOrig = try XCTUnwrap(origRep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB))
+            let cComp = try XCTUnwrap(compRep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB))
+            XCTAssertEqual(cOrig.redComponent, cComp.redComponent, accuracy: 0.15)
+            XCTAssertEqual(cOrig.greenComponent, cComp.greenComponent, accuracy: 0.15)
+            XCTAssertEqual(cOrig.blueComponent, cComp.blueComponent, accuracy: 0.15)
+        }
+    }
+    
     func testPDFPageSelectionParsing() async {
         let engine = OmniConverterEngine.shared
         
